@@ -20,3 +20,23 @@ python3 -B demo.py
 ```
 
 The demo reads a temporary capture, verifies two members and prints their offsets. A shortened copy delivers the first member and reports a truncated second member.
+
+## Redundant stripes for batch groups
+
+A station publishes a group of 3–6 batches together with one XOR parity object so the center can still deliver any one batch's plaintext when its original object is missing or damaged and the station is offline.
+
+`build_stripe(sources, output_dir)` validates each `sources[i]` (a blocking binary stream numbered from 1, supporting only `read(n)` with short reads) as exactly one complete standard gzip member with a full trailer and no trailing bytes. Each batch is capped at 16 MiB of compressed data and 24 MiB of plaintext; an empty plaintext is allowed. Any defect raises `InvalidMember` with `number` set to the 1-based input batch. On success the previously absent `output_dir` is published by an atomic directory rename containing the source bytes verbatim as `batch-<n>.gz` and exactly one `repair.bin` (the XOR of all batch plaintexts zero-padded to the longest, hence at most 24 MiB + 64 KiB). The returned manifest is JSON-round-trippable and stays under 64 KiB:
+
+```python
+{
+  "batches": [{"plain_size": 12345, "sha256": "<lowercase hex>"}, ...],  # ordered by number
+  "repair_size": 18874368,
+  "repair_sha256": "<lowercase hex>"
+}
+```
+
+A failed build removes its staging directory, so `output_dir` never appears. All plaintext and parity processing is streamed through local spool files in 16 KiB read chunks; the measured tracemalloc peak increment for either entry point stays well below 8 MiB even for an 18–24 MiB batch.
+
+`deliver_batch(manifest, number, open_object, destination)` first fetches only `batch-<number>.gz` via `open_object(name)` and validates the single-member rule plus the manifest plaintext length and SHA-256 (a transport re-compression with another level or gzip header is still accepted when the plaintext matches). A good object is atomically written to `destination` and the call returns `'direct'` without opening anything else. If the object is absent (`FileNotFoundError`) or invalid, the call verifies `repair.bin` (length and SHA-256) and every other `batch-<n>.gz` (single-member rule, plaintext length and digest), XOR-recombines the requested plaintext, and only after its reconstructed length and digest verify does it atomically replace `destination` and return `'repaired'`. Any required spare object missing or failing verification raises `UnrecoverableBatch`; unrelated I/O errors propagate unchanged. Each object is opened at most once per call, at most one fetched stream is held at a time and every obtained stream is closed. A failed delivery never overwrites an existing `destination` and never creates a missing one; calls are stateless and safe to retry. Batch numbers outside `[1, len(manifest["batches"])]` raise `ValueError` before any object is fetched.
+
+`python3 -B -m unittest test_stripe -v` runs the stripe acceptance and contract tests, including the 18 MiB direct read, a truncated target repaired from a re-compressed long witness, truncated-witness and corrupt-`repair.bin` rejection with destination preservation, and the two-member-source build atomicity check.
