@@ -1,12 +1,16 @@
 """Deliver validated members of a concatenated gzip capture, in stream order."""
 from contextlib import contextmanager
 from dataclasses import dataclass
+import collections
 import fcntl
 import hashlib
 import json
 import os
+import queue
 import re
+import selectors
 import shutil
+import struct
 import tempfile
 import threading
 import time
@@ -1398,3 +1402,586 @@ class CaptureLog:
         if paths:
             self._ensure_layout()
         return _SnapshotStream(paths)
+
+
+# ---------------------------------------------------------------------------
+# Live interleaved batch intake and non-blocking pipe delivery
+# ---------------------------------------------------------------------------
+
+LIVE_CHUNK_SIZE = 16 * 1024
+LIVE_MAX_DATA_FRAME = 64 * 1024
+LIVE_MIN_OFFER = 18
+LIVE_MAX_OFFER = 24 * 1024 * 1024
+LIVE_MAX_COMPRESSED = 16 * 1024 * 1024
+LIVE_MAX_PLAIN = 24 * 1024 * 1024
+LIVE_MAX_CAPACITY = 32 * 1024 * 1024
+LIVE_MAX_ACTIVE_BATCHES = 16
+LIVE_MAX_STATIONS = 8
+LIVE_MAX_PIPES_PER_STATION = 2
+LIVE_QUEUE_DEPTH = 8
+LIVE_MESSAGE_HEADER = struct.Struct('>III')
+LIVE_SPOOL_PREFIX = '.live-spool-'
+
+
+class LiveIntakeError(ValueError):
+    """A malformed frame, route table or parameter violates the intake contract."""
+
+
+class _LiveBatch:
+    """One batch's admission accounting, streaming validation and spool."""
+
+    __slots__ = ('station', 'batch', 'offer', 'state', 'decoder', 'hasher',
+                 'plain_len', 'compressed_len', 'spool_fd', 'spool_path',
+                 'held', 'done', 'outstanding')
+
+    def __init__(self, station, batch, offer):
+        self.station = station
+        self.batch = batch
+        self.offer = offer
+        # 'receive' -> 'verified' -> 'delivering' -> 'released', or
+        # 'draining' for an invalid batch whose remaining frames are ignored.
+        self.state = 'receive'
+        self.decoder = zlib.decompressobj(wbits=31)
+        self.hasher = hashlib.sha256()
+        self.plain_len = 0
+        self.compressed_len = 0
+        self.spool_fd = None
+        self.spool_path = None
+        # Bytes the throttled decoder has not consumed yet.
+        self.held = b''
+        # True once the single gzip member has fully validated.
+        self.done = False
+        # Number of target pipes that still owe this batch's full message.
+        self.outstanding = 0
+
+    def close_spool(self):
+        if self.spool_fd is not None:
+            try:
+                os.close(self.spool_fd)
+            except OSError:
+                pass
+            self.spool_fd = None
+
+    def remove_spool(self):
+        self.close_spool()
+        if self.spool_path is not None:
+            _unlink_quiet(self.spool_path)
+            self.spool_path = None
+
+
+class _PipeState:
+    """Write cursor for one non-blocking destination pipe.
+
+    One state per physical descriptor means stations sharing a pipe serialise
+    automatically: ``pending`` is a strict FIFO of batches whose messages this
+    pipe still owes; a message is never started until the previous one finished
+    or the read end closed.
+    """
+
+    __slots__ = ('fd', 'pending', 'entry', 'header', 'header_sent',
+                 'position', 'closed', 'armed')
+
+    def __init__(self, fd):
+        self.fd = fd
+        # deque of _LiveBatch entries awaiting/under delivery on this pipe.
+        self.pending = collections.deque()
+        self.entry = None          # batch whose message is currently writing
+        self.header = b''
+        self.header_sent = 0
+        self.position = 0
+        self.closed = False
+        self.armed = False
+
+
+class _LiveIntake:
+    """State machine driving validation, quota and all pipe deliveries."""
+
+    def __init__(self, routes, notify, scratch_dir, capacity):
+        self._route_fds = {
+            station: tuple(dict.fromkeys(fds)) for station, fds in routes.items()
+        }
+        self._notify = notify
+        self._scratch_dir = scratch_dir
+        self._capacity = capacity
+
+        self._active = {}          # (station, batch) -> _LiveBatch
+        self._granted_bytes = 0
+        self._pipes = {fd: _PipeState(fd) for fds in self._route_fds.values()
+                       for fd in fds}
+        self._selector = selectors.DefaultSelector()
+        self._spool_seq = 0
+
+    # -- quota / admission -------------------------------------------------
+
+    def admit_offer(self, station, batch, offer):
+        if station not in self._route_fds:
+            raise LiveIntakeError(
+                f'frame for station {station} has no route entry')
+        key = (station, batch)
+        if key in self._active:
+            # A station must wait for its own end before a new offer; a
+            # duplicate offer for an admitted batch is a protocol violation.
+            raise LiveIntakeError(
+                f'duplicate offer for station {station} batch {batch}')
+        live_batches = sum(1 for entry in self._active.values()
+                           if entry.state != 'draining')
+        if live_batches >= LIVE_MAX_ACTIVE_BATCHES \
+                or self._granted_bytes + offer > self._capacity:
+            self._notify(station, batch, 'full')
+            return
+        entry = _LiveBatch(station, batch, offer)
+        self._active[key] = entry
+        self._granted_bytes += offer
+        self._notify(station, batch, 'granted')
+
+    # -- validation --------------------------------------------------------
+
+    def _open_spool(self, entry):
+        self._spool_seq += 1
+        fd, path = tempfile.mkstemp(
+            dir=self._scratch_dir,
+            prefix=f'{LIVE_SPOOL_PREFIX}{entry.station}-{entry.batch}-',
+            suffix=f'.{self._spool_seq}.tmp')
+        entry.spool_fd = fd
+        entry.spool_path = path
+        # Unlink immediately: the open inode still backs the spool, and no
+        # scratch name can survive an abrupt failure.  It counts toward disk
+        # usage while open and is reclaimed the moment the fd closes.
+        _unlink_quiet(path)
+
+    def _fail(self, entry):
+        """Mark a batch invalid, notify and return its admission immediately."""
+        entry.remove_spool()
+        self._granted_bytes -= entry.offer
+        self._active.pop((entry.station, entry.batch), None)
+        self._notify(entry.station, entry.batch, 'invalid')
+        # Keep a lightweight tombstone only while frames of this batch may
+        # still arrive; it carries no quota and no batch-count slot.
+        tomb = _LiveBatch(entry.station, entry.batch, 0)
+        tomb.state = 'draining'
+        self._active[(entry.station, entry.batch)] = tomb
+
+    def _feed(self, entry, chunk):
+        """Stream one data frame through the decoder into the plaintext spool.
+
+        Returns False when the batch has become invalid (caller already
+        notified); True while the batch remains receivable.  Output is
+        throttled to small pieces, so a 24 MiB plaintext never lands on the
+        Python heap.
+        """
+        try:
+            if entry.spool_fd is None:
+                self._open_spool(entry)
+            entry.compressed_len += len(chunk)
+            if entry.compressed_len > entry.offer \
+                    or entry.compressed_len > LIVE_MAX_COMPRESSED:
+                return False
+            entry.held = bytes(chunk)
+            while entry.held:
+                if entry.done:
+                    # The member already ended: any further byte is trailing.
+                    return False
+                room = entry.offer - entry.plain_len
+                try:
+                    if room <= 0:
+                        piece = entry.decoder.decompress(entry.held, 1)
+                        if piece:
+                            return False
+                    else:
+                        piece = entry.decoder.decompress(
+                            entry.held, min(room, LIVE_CHUNK_SIZE))
+                except zlib.error:
+                    return False
+                entry.held = entry.decoder.unconsumed_tail
+                if piece:
+                    # A regular-file spool write cannot short-write, but loop
+                    # defensively so the whole piece is always persisted.
+                    view = memoryview(piece)
+                    while view:
+                        written = os.write(entry.spool_fd, view)
+                        if written <= 0:
+                            return False
+                        view = view[written:]
+                    entry.hasher.update(piece)
+                    entry.plain_len += len(piece)
+                    if entry.plain_len > entry.offer \
+                            or entry.plain_len > LIVE_MAX_PLAIN:
+                        return False
+                if entry.decoder.eof:
+                    if entry.held:
+                        # Output throttling parked part of the member; keep
+                        # feeding it until the whole frame is consumed.
+                        continue
+                    if not self.decoder_is_complete(entry):
+                        return False
+                    if entry.decoder.unused_data:
+                        # Bytes of this frame past the member's end.
+                        return False
+                    entry.done = True
+                    entry.held = b''
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def decoder_is_complete(entry):
+        if not entry.decoder.eof:
+            return False
+        try:
+            entry.decoder.flush()  # verifies the gzip CRC32/ISIZE trailer
+        except zlib.error:
+            return False
+        return True
+
+    def handle_data(self, station, batch, value):
+        entry = self._active.get((station, batch))
+        if entry is None:
+            # Data for a batch that was never granted: contract violation.
+            raise LiveIntakeError(
+                f'data frame without a grant for station {station} batch {batch}')
+        if entry.state == 'draining':
+            return  # ignore the remainder of an already invalid batch
+        if not self._feed(entry, value):
+            self._fail(entry)
+
+    def handle_end(self, station, batch):
+        entry = self._active.get((station, batch))
+        if entry is None:
+            raise LiveIntakeError(
+                f'end frame without a grant for station {station} batch {batch}')
+        if entry.state == 'draining':
+            self._active.pop((station, batch), None)
+            return
+        valid = entry.done and not entry.held
+        if not valid:
+            # Missing/bad trailer, an unfinished member or a limit breach.
+            self._fail(entry)
+            self._active.pop((station, batch), None)
+            return
+        entry.state = 'verified'
+        # Keep the spool fd open: delivery preads through it.  The name was
+        # unlinked at creation, so release is just closing this fd later.
+        self._notify(station, batch, 'verified')
+        self._enqueue_delivery(entry)
+
+    # -- delivery ----------------------------------------------------------
+
+    def _enqueue_delivery(self, entry):
+        entry.state = 'delivering'
+        entry.outstanding = 0
+        for fd in self._route_fds[entry.station]:
+            pipe = self._pipes[fd]
+            if pipe.closed:
+                # A pipe whose read end already closed never gets the message.
+                continue
+            entry.outstanding += 1
+            pipe.pending.append(entry)
+            if pipe.entry is None:
+                self._activate_head(pipe)
+        if entry.outstanding == 0:
+            # Every target pipe was already closed.
+            self._release_if_done(entry)
+
+    def _activate_head(self, pipe):
+        """Start writing the FIFO head's message and arm the selector."""
+        if pipe.closed or pipe.entry is not None or not pipe.pending:
+            return
+        entry = pipe.pending[0]
+        pipe.entry = entry
+        pipe.header = LIVE_MESSAGE_HEADER.pack(
+            entry.station, entry.batch, entry.plain_len)
+        pipe.header_sent = 0
+        pipe.position = 0
+        if not pipe.armed:
+            self._selector.register(pipe.fd, selectors.EVENT_WRITE)
+            pipe.armed = True
+
+    def pump(self, pipe):
+        """Make as much non-blocking write progress as possible on one pipe."""
+        if pipe.closed or pipe.entry is None:
+            return
+        entry = pipe.entry
+        try:
+            if pipe.header_sent < len(pipe.header):
+                sent = os.write(
+                    pipe.fd,
+                    memoryview(pipe.header)[pipe.header_sent:])
+                if sent == 0:
+                    return
+                pipe.header_sent += sent
+                if pipe.header_sent < len(pipe.header):
+                    return
+            while True:
+                chunk = os.pread(
+                    entry.spool_fd, LIVE_CHUNK_SIZE, pipe.position)
+                if not chunk:
+                    break
+                sent = os.write(pipe.fd, chunk)
+                if sent == 0:
+                    return
+                pipe.position += sent
+                if sent < len(chunk):
+                    return  # EAGAIN/short write: resume from this position
+        except BlockingIOError:
+            return  # pipe temporarily full; registration stays active
+        except OSError:
+            # EPIPE/EBADF: the read end was closed.  This pipe stops, but no
+            # other pipe and no uplink processing are affected.
+            self._close_pipe(pipe)
+            return
+        if pipe.position >= entry.plain_len:
+            self._message_accepted(pipe, entry)
+
+    def _message_accepted(self, pipe, entry):
+        """One full message landed: pop it, start the next, maybe release."""
+        if pipe.pending and pipe.pending[0] is entry:
+            pipe.pending.popleft()
+        pipe.entry = None
+        entry.outstanding -= 1
+        self._release_if_done(entry)
+        if pipe.pending:
+            self._activate_head(pipe)
+        elif not pipe.closed:
+            self._disarm(pipe)
+
+    def _close_pipe(self, pipe):
+        """Read end gone: drop every queued message on just this pipe."""
+        was_armed = pipe.armed
+        pipe.closed = True
+        pipe.entry = None
+        abandoned = list(pipe.pending)
+        pipe.pending.clear()
+        if was_armed:
+            self._disarm(pipe)
+        for entry in abandoned:
+            entry.outstanding -= 1
+            self._release_if_done(entry)
+
+    def _disarm(self, pipe):
+        if pipe.armed:
+            try:
+                self._selector.unregister(pipe.fd)
+            except (KeyError, ValueError):
+                pass
+            pipe.armed = False
+
+    def _release_if_done(self, entry):
+        if entry.state != 'delivering' or entry.outstanding > 0:
+            return
+        entry.state = 'released'
+        entry.remove_spool()
+        self._granted_bytes -= entry.offer
+        self._active.pop((entry.station, entry.batch), None)
+        self._notify(entry.station, entry.batch, 'released')
+
+    # -- uplink lifecycle --------------------------------------------------
+
+    def finish_uplink(self):
+        """Frames stopped: incomplete batches fail; verified ones keep flowing."""
+        for entry in list(self._active.values()):
+            if entry.state == 'draining':
+                self._active.pop((entry.station, entry.batch), None)
+            elif entry.state == 'receive':
+                self._fail(entry)
+                self._active.pop((entry.station, entry.batch), None)
+
+    def all_drained(self):
+        return not any(
+            entry.state in ('receive', 'verified', 'delivering')
+            for entry in self._active.values())
+
+    def close(self):
+        for entry in list(self._active.values()):
+            entry.remove_spool()
+        for pipe in self._pipes.values():
+            self._disarm(pipe)
+        self._selector.close()
+
+
+def _wake(wake_wr):
+    """Signal the main loop; the pipe is level-triggered so a full pipe that
+    raises BlockingIOError only means a wake is already pending."""
+    try:
+        os.write(wake_wr, b'\x00')
+    except BlockingIOError:
+        pass
+
+
+def _pump_frames(frames, inbox, wake_wr):
+    """Thread shim: blocking frame iterator -> bounded queue + wake pipe."""
+    try:
+        for frame in frames:
+            inbox.put(frame)
+            _wake(wake_wr)
+    except BaseException as exc:  # surfaced by the main loop after draining
+        inbox.put(('__error__', exc))
+        _wake(wake_wr)
+    finally:
+        inbox.put(('__eof__', None))
+        _wake(wake_wr)
+
+
+def _require_u32(name, value):
+    if type(value) is not int or not 0 < value <= 0xFFFFFFFF:
+        raise LiveIntakeError(f'{name} must be a positive uint32, got {value!r}')
+
+
+def receive_live(frames, routes, notify, scratch_dir, *, capacity):
+    """Receive interleaved live gzip batches and deliver plaintext to pipes.
+
+    ``frames`` is a blocking, non-rewindable iterator of
+    ``(kind, station, batch, value)`` tuples with kinds ``'offer'``,
+    ``'data'`` and ``'end'``.  Each accepted batch must contain exactly one
+    complete standard gzip member whose compressed and plaintext lengths stay
+    within both the member limits and the batch's own offer.
+
+    Admission honours ``capacity`` (total granted, unreleased offers) and a
+    ceiling of 16 active batches: a refusable request gets ``'full'`` with no
+    quota change, an accepted one gets ``'granted'``.  Defective batches get
+    ``'invalid'`` and an immediate quota refund while other stations continue.
+    A whole validated batch is announced with ``'verified'`` before any pipe
+    sees its bytes; every target pipe then receives one
+    ``station|batch|plain_len`` big-endian header followed by the plaintext.
+    Slow or closed pipes never block the uplink or other pipes, and writes
+    resume exactly where they paused.  ``'released'`` (with quota refund)
+    follows once every target pipe accepted the full message or closed.
+
+    All spooling uses files inside ``scratch_dir`` (unlinked while open); the
+    function cleans every spool before returning.
+    """
+    if not callable(notify):
+        raise LiveIntakeError('notify must be callable')
+    if type(capacity) is not int or not 1 <= capacity <= LIVE_MAX_CAPACITY:
+        raise LiveIntakeError(
+            f'capacity must be an integer in [1, {LIVE_MAX_CAPACITY}]')
+    if not isinstance(routes, dict) or not 1 <= len(routes) <= LIVE_MAX_STATIONS:
+        raise LiveIntakeError(
+            f'routes must map 1..{LIVE_MAX_STATIONS} stations to pipe lists')
+
+    normalized = {}
+    seen_fds = set()
+    for station, fds in routes.items():
+        _require_u32('route station', station)
+        if not isinstance(fds, (tuple, list)) \
+                or not 1 <= len(fds) <= LIVE_MAX_PIPES_PER_STATION:
+            raise LiveIntakeError(
+                f'station {station} needs 1..{LIVE_MAX_PIPES_PER_STATION} pipes')
+        clean = []
+        for fd in fds:
+            if type(fd) is not int or fd < 0:
+                raise LiveIntakeError('route entries must be integer fds')
+            if fd not in clean:
+                clean.append(fd)
+        if len(clean) != len(fds):
+            raise LiveIntakeError(f'station {station} has duplicate pipe fds')
+        normalized[station] = clean
+        for fd in clean:
+            if fd not in seen_fds:
+                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                if not (flags & os.O_NONBLOCK):
+                    raise LiveIntakeError(
+                        f'pipe fd {fd} must be non-blocking (O_NONBLOCK)')
+                seen_fds.add(fd)
+
+    scratch = os.fsdecode(os.fspath(scratch_dir))
+    os.makedirs(scratch, exist_ok=True)
+
+    wake_rd, wake_wr = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    inbox = queue.Queue(maxsize=LIVE_QUEUE_DEPTH)
+    intake = _LiveIntake(normalized, notify, scratch, capacity)
+    pump_error = None
+    uplink_done = False
+
+    worker = threading.Thread(
+        target=_pump_frames, args=(frames, inbox, wake_wr),
+        name='gzip-live-frames', daemon=True)
+    worker.start()
+    try:
+        intake._selector.register(wake_rd, selectors.EVENT_READ)
+        while True:
+            # 1) Drain every frame the worker has already queued.
+            while True:
+                try:
+                    frame = inbox.get_nowait()
+                except queue.Empty:
+                    break
+                kind = frame[0]
+                if kind == '__eof__':
+                    uplink_done = True
+                    break
+                if kind == '__error__':
+                    pump_error = frame[1]
+                    uplink_done = True
+                    break
+                try:
+                    _dispatch_frame(intake, frame)
+                except BaseException:
+                    uplink_done = True
+                    pump_error = None
+                    raise
+            if uplink_done:
+                intake.finish_uplink()
+
+            # 2) Push every currently writable pipe as far as it accepts.
+            for pipe in intake._pipes.values():
+                if pipe.armed and not pipe.closed:
+                    intake.pump(pipe)
+
+            # 3) Drain the level-triggered wake pipe, then stop when finished.
+            if uplink_done and intake.all_drained():
+                while True:
+                    try:
+                        if not os.read(wake_rd, 4096):
+                            break
+                    except BlockingIOError:
+                        break
+                break
+            for _key, _mask in intake._selector.select():
+                if _key.fd == wake_rd:
+                    while True:
+                        try:
+                            if not os.read(wake_rd, 4096):
+                                break
+                        except BlockingIOError:
+                            break
+                else:
+                    intake.pump(intake._pipes[_key.fd])
+    finally:
+        try:
+            intake.close()
+        finally:
+            os.close(wake_rd)
+            os.close(wake_wr)
+            worker.join(timeout=5)
+        # Defensive: no scratch file of this call may remain named on disk.
+        for name in os.listdir(scratch):
+            if name.startswith(LIVE_SPOOL_PREFIX):
+                _unlink_quiet(os.path.join(scratch, name))
+    if pump_error is not None:
+        raise pump_error
+
+
+def _dispatch_frame(intake, frame):
+    if not isinstance(frame, tuple) or len(frame) != 4:
+        raise LiveIntakeError('each frame must be a 4-tuple')
+    kind, station, batch, value = frame
+    _require_u32('station', station)
+    _require_u32('batch', batch)
+    if kind == 'offer':
+        if type(value) is not int \
+                or not LIVE_MIN_OFFER <= value <= LIVE_MAX_OFFER:
+            raise LiveIntakeError(
+                f'offer must be an int in [{LIVE_MIN_OFFER}, {LIVE_MAX_OFFER}]')
+        intake.admit_offer(station, batch, value)
+    elif kind == 'data':
+        if not isinstance(value, (bytes, bytearray)) \
+                or not 1 <= len(value) <= LIVE_MAX_DATA_FRAME:
+            raise LiveIntakeError(
+                f'data payload must be 1..{LIVE_MAX_DATA_FRAME} bytes')
+        intake.handle_data(station, batch, value)
+    elif kind == 'end':
+        if value is not None:
+            raise LiveIntakeError('end frame value must be None')
+        intake.handle_end(station, batch)
+    else:
+        raise LiveIntakeError(f'unknown frame kind {kind!r}')
