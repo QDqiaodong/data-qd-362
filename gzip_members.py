@@ -1,11 +1,15 @@
 """Deliver validated members of a concatenated gzip capture, in stream order."""
 from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
+import threading
+import time
 import zlib
 
 READ_SIZE = 8192
@@ -813,3 +817,584 @@ def deliver_batch(manifest, number, open_object, destination):
             raise
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Reopenable local capture log with replay/conflict/retire semantics
+# ---------------------------------------------------------------------------
+
+CAPTURE_READ_SIZE = 16 * 1024
+MAX_CAPTURE_CAPACITY = 128 * 1024 * 1024
+MAX_RETAINED_BATCHES = 64
+CAPTURE_META_NAME = 'meta.json'
+CAPTURE_LOCK_NAME = '.lock'
+CAPTURE_DATA_DIR = 'data'
+CAPTURE_TMP_DIR = 'tmp'
+CAPTURE_META_VERSION = 1
+
+_DATA_NAME_RE = re.compile(r'(\d+)\.gz\Z')
+
+
+class _DiscardSink:
+    """Plaintext sink that drops every byte (validation still runs)."""
+
+    def write(self, data):
+        return len(data)
+
+
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _fsync_directory(path):
+    flags = os.O_RDONLY
+    if hasattr(os, 'O_DIRECTORY'):
+        flags |= os.O_DIRECTORY
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _stage_json(directory, prefix, payload):
+    """Write ``payload`` (bytes) to a durable temp file in ``directory``.
+
+    Returns the temp path; the caller owns publication or removal.
+    """
+    fd, stage_path = tempfile.mkstemp(dir=directory, prefix=prefix, suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        _unlink_quiet(stage_path)
+        raise
+    return stage_path
+
+
+def _files_byte_equal(path_a, path_b):
+    """Chunked byte comparison so neither member is materialised on the heap."""
+    with open(path_a, 'rb') as handle_a, open(path_b, 'rb') as handle_b:
+        while True:
+            chunk_a = handle_a.read(CAPTURE_READ_SIZE)
+            chunk_b = handle_b.read(CAPTURE_READ_SIZE)
+            if chunk_a != chunk_b:
+                return False
+            if not chunk_a:
+                return True
+
+
+class _SnapshotStream:
+    """Concatenated original member bytes pinned by open file descriptors.
+
+    Every covered member is opened when the snapshot is created, so a later
+    prune (which unlinks the names) or writer restart cannot change the
+    delivered bytes or the fixed end position.  Reads are served in bounded
+    pieces and never buffer a whole member.
+    """
+
+    def __init__(self, paths):
+        self._fds = []
+        self._total = 0
+        for path in paths:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                self._total += os.fstat(fd).st_size
+            except BaseException:
+                os.close(fd)
+                raise
+            self._fds.append(fd)
+        self._index = 0
+        self._remaining = self._total
+        self._closed = False
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError('read from a closed capture snapshot')
+        if size is None or size < 0:
+            want = self._remaining
+        elif size == 0:
+            return b''
+        else:
+            want = min(int(size), self._remaining)
+        if want == 0:
+            return b''
+
+        pieces = []
+        delivered = 0
+        while delivered < want and self._index < len(self._fds):
+            chunk = os.read(self._fds[self._index], want - delivered)
+            if not chunk:
+                self._index += 1
+                continue
+            pieces.append(chunk)
+            delivered += len(chunk)
+            self._remaining -= len(chunk)
+        if len(pieces) == 1:
+            return pieces[0]
+        return b''.join(pieces)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        for fd in self._fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds = []
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+
+class CaptureLog:
+    """A reopenable, locally persisted log of numbered gzip members.
+
+    The writer (a single process that serialises ``append``/``prune``) commits
+    members as immutable ``data/<seq>.gz`` objects and a small atomic
+    ``meta.json`` boundary record.  Readers open :meth:`snapshot` streams that
+    pin member inodes, so pruning or restarting the writer never mutates an
+    already opened snapshot.
+    """
+
+    def __init__(self, root, *, capacity):
+        if type(capacity) is not int:
+            raise ValueError('capacity must be a positive integer of at most 128 MiB')
+        if not 1 <= capacity <= MAX_CAPTURE_CAPACITY:
+            raise ValueError('capacity must be an integer in [1, 128 MiB]')
+        root_path = os.fspath(root)
+        self._root = os.path.abspath(root_path)
+        os.makedirs(self._root, exist_ok=True)
+        if not os.path.isdir(self._root):
+            raise NotADirectoryError(f'capture root is not a directory: {self._root}')
+
+        self._capacity = capacity
+        self._data_dir = os.path.join(self._root, CAPTURE_DATA_DIR)
+        self._tmp_dir = os.path.join(self._root, CAPTURE_TMP_DIR)
+
+        self._meta_path = os.path.join(self._root, CAPTURE_META_NAME)
+        self._lock_path = os.path.join(self._root, CAPTURE_LOCK_NAME)
+        self._call_lock = threading.Lock()
+
+        # All processes reopening a log must agree on the quota.  A reader
+        # constructing the object validates this up front as well.
+        try:
+            with open(self._meta_path, 'rb') as handle:
+                existing = json.loads(handle.read().decode('utf-8'))
+        except FileNotFoundError:
+            existing = None
+        except (OSError, json.JSONDecodeError):
+            existing = None
+        if isinstance(existing, dict) and existing.get('capacity') is not None \
+                and int(existing['capacity']) != self._capacity:
+            raise ValueError(
+                f'CaptureLog capacity {self._capacity} differs from the persisted '
+                f'capacity {existing["capacity"]} of {self._root}')
+
+    @property
+    def root(self):
+        return self._root
+
+    @property
+    def capacity(self):
+        return self._capacity
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def _ensure_layout(self):
+        os.makedirs(self._data_dir, exist_ok=True)
+        os.makedirs(self._tmp_dir, exist_ok=True)
+
+    def _member_path(self, seq):
+        return os.path.join(self._data_dir, f'{seq:06d}.gz')
+
+    def _fresh_meta(self):
+        return {
+            'v': CAPTURE_META_VERSION,
+            'capacity': self._capacity,
+            'high': 0,
+            'through': 0,
+            'bytes': 0,
+        }
+
+    def _read_meta(self):
+        # A missing meta.json is the normal empty-log state and is reported at
+        # once.  Parse/IO failures are retried briefly: meta is published by an
+        # atomic replace, but a few local network/FUSE mounts exhibit weak
+        # coherence while a concurrent writer replaces the record.
+        last_error = None
+        for attempt in range(6):
+            try:
+                with open(self._meta_path, 'rb') as handle:
+                    raw = handle.read()
+                meta = json.loads(raw.decode('utf-8'))
+                if not isinstance(meta, dict):
+                    raise ValueError('capture metadata is corrupt')
+                return meta
+            except FileNotFoundError:
+                return None
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                    ValueError) as exc:
+                last_error = exc
+                time.sleep(0.005 * (attempt + 1))
+        raise ValueError(f'capture metadata is unreadable: {last_error}')
+
+    def _write_meta_atomic(self, meta):
+        payload = json.dumps(meta, separators=(',', ':')).encode('utf-8')
+        stage_path = _stage_json(self._tmp_dir, 'meta-', payload)
+        try:
+            os.replace(stage_path, self._meta_path)
+            _fsync_directory(self._root)
+        except BaseException:
+            _unlink_quiet(stage_path)
+            raise
+
+    @contextmanager
+    def _writer_lock(self):
+        """Best-effort cross-process writer serialization.
+
+        The documented deployment has exactly one writer process; the lock is
+        also released by the kernel when a writer is killed at a checkpoint.
+        Some local mounts do not enforce flock, so correctness never depends
+        on it alone -- the atomic metadata/rename protocol does.
+        """
+        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                pass
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    def _recover(self):
+        """Reconcile the directory with the committed metadata.
+
+        Runs at the start of every mutating call on the (single) writer.
+        Removes staging left by a process killed at ``prepared``/anywhere,
+        drops data objects already retired by a committed prune whose unlink
+        was interrupted, and adopts a data object renamed in the narrow append
+        commit window before the metadata replace.  Returns canonical meta.
+        """
+        self._ensure_layout()
+        data_sizes = {}
+        for name in os.listdir(self._data_dir):
+            match = _DATA_NAME_RE.match(name)
+            if not match:
+                continue
+            seq = int(match.group(1))
+            try:
+                data_sizes[seq] = os.path.getsize(
+                    os.path.join(self._data_dir, name))
+            except OSError:
+                continue
+
+        # Everything under tmp/ is staging owned by an interrupted operation
+        # of a previous writer; the current writer is the sole mutator.
+        for name in os.listdir(self._tmp_dir):
+            path = os.path.join(self._tmp_dir, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+        meta = self._read_meta()
+        if meta is None:
+            if data_sizes:
+                high = max(data_sizes)
+                meta = self._fresh_meta()
+                meta['high'] = high
+            else:
+                return self._fresh_meta()
+
+        try:
+            high = int(meta.get('high', 0))
+            through = int(meta.get('through', 0))
+            recorded_capacity = meta.get('capacity')
+        except (TypeError, ValueError) as exc:
+            raise ValueError('capture metadata is corrupt') from exc
+
+        if recorded_capacity is not None and int(recorded_capacity) != self._capacity:
+            raise ValueError(
+                f'CaptureLog capacity {self._capacity} differs from the persisted '
+                f'capacity {recorded_capacity} of {self._root}')
+
+        if not 0 <= through <= high:
+            raise ValueError('capture metadata has an invalid prune boundary')
+
+        # Retired objects may linger if a prune committed its boundary but was
+        # killed before unlinking; remove them now.
+        for seq in list(data_sizes):
+            if seq <= through:
+                _unlink_quiet(self._member_path(seq))
+                del data_sizes[seq]
+
+        # Adoption window for append: data/<high+1>.gz was renamed and fsynced
+        # but meta.json had not yet been replaced when the process died.
+        while high + 1 in data_sizes:
+            high += 1
+
+        retained_bytes = sum(size for seq, size in data_sizes.items()
+                            if through < seq <= high)
+
+        canonical = self._fresh_meta()
+        canonical['high'] = high
+        canonical['through'] = through
+        canonical['bytes'] = retained_bytes
+
+        if (meta.get('high') != high or meta.get('through') != through
+                or meta.get('bytes') != retained_bytes
+                or meta.get('v') != CAPTURE_META_VERSION
+                or meta.get('capacity') != self._capacity):
+            self._write_meta_atomic(canonical)
+        return canonical
+
+    def _spool_member(self, stream, seq):
+        """Validate one member from ``stream`` and spool its exact bytes.
+
+        Returns the closed, fsynced staging path.  The caller's stream is
+        never closed.  Every structural, checksum or limit defect raises
+        ``InvalidMember`` and the staging file is removed.
+        """
+        fd, part_path = tempfile.mkstemp(
+            dir=self._tmp_dir, prefix='member-', suffix='.part')
+        spool = os.fdopen(fd, 'wb')
+        try:
+            _member_size, _plain_size, _plain_digest = _validate_single_member(
+                stream, seq, MAX_BATCH_COMPRESSED, MAX_BATCH_PLAIN,
+                _DiscardSink(), spool)
+            spool.flush()
+            os.fsync(spool.fileno())
+        except BaseException:
+            spool.close()
+            _unlink_quiet(part_path)
+            raise
+        else:
+            spool.close()
+        return part_path
+
+    def _append_retained(self, meta, seq, stream):
+        """Compare a legal incoming member with an already retained seq."""
+        part_path = self._spool_member(stream, seq)
+        try:
+            stored_path = self._member_path(seq)
+            if not os.path.exists(stored_path):
+                # The metadata claims the batch is retained but its object is
+                # gone; recovery only removes seq <= through, so this is
+                # external damage.  Surface the missing object rather than
+                # silently changing the log.
+                raise FileNotFoundError(stored_path)
+            if _files_byte_equal(part_path, stored_path):
+                return 'replayed'
+            return 'conflict'
+        finally:
+            _unlink_quiet(part_path)
+
+    def _append_new(self, meta, seq, stream, checkpoint):
+        part_path = self._spool_member(stream, seq)
+        meta_stage_path = None
+        try:
+            member_bytes = os.path.getsize(part_path)
+            retained_count = meta['high'] - meta['through']
+            if (retained_count >= MAX_RETAINED_BATCHES
+                    or meta['bytes'] + member_bytes > self._capacity):
+                return 'full'
+
+            new_meta = {
+                'v': CAPTURE_META_VERSION,
+                'capacity': self._capacity,
+                'high': seq,
+                'through': meta['through'],
+                'bytes': meta['bytes'] + member_bytes,
+            }
+            meta_payload = json.dumps(
+                new_meta, separators=(',', ':')).encode('utf-8')
+            meta_stage_path = _stage_json(self._tmp_dir, 'meta-', meta_payload)
+
+            # Data is durable and the commit record is staged, but the
+            # published meta.json still describes the pre-append state.
+            if checkpoint is not None:
+                checkpoint('prepared')
+
+            final_path = self._member_path(seq)
+            os.rename(part_path, final_path)
+            _fsync_directory(self._data_dir)
+            part_path = None  # type: ignore[assignment]
+
+            os.replace(meta_stage_path, self._meta_path)
+            _fsync_directory(self._root)
+            meta_stage_path = None
+
+            # The commit is persistent and visible; pause before returning.
+            if checkpoint is not None:
+                checkpoint('committed')
+            return 'appended'
+        finally:
+            if part_path is not None:
+                _unlink_quiet(part_path)
+            if meta_stage_path is not None:
+                _unlink_quiet(meta_stage_path)
+
+    def append(self, seq, stream, *, checkpoint=None):
+        """Append ``seq``'s exactly-one-gzip-member stream to the log.
+
+        Returns one of ``'appended'``, ``'replayed'``, ``'conflict'``,
+        ``'retired'`` or ``'full'``.  Retired and gap sequences are classified
+        before the stream is read.  The caller keeps ownership of ``stream``
+        and closes it.
+        """
+        if type(seq) is not int or seq < 1:
+            raise ValueError('seq must be a positive integer')
+        if checkpoint is not None and not callable(checkpoint):
+            raise TypeError('checkpoint must be callable or None')
+
+        with self._call_lock:
+            with self._writer_lock():
+                meta = self._recover()
+                high = meta['high']
+                through = meta['through']
+
+                if seq > high:
+                    if seq != high + 1:
+                        raise ValueError(
+                            f'sequence gap: next expected seq is {high + 1}, '
+                            f'got {seq}')
+                    return self._append_new(meta, seq, stream, checkpoint)
+
+                if seq <= through:
+                    return 'retired'
+
+                return self._append_retained(meta, seq, stream)
+
+    def prune(self, through, *, checkpoint=None):
+        """Retire every batch with seq <= ``through`` (inclusive).
+
+        ``through`` must be a nonnegative integer not above the highest
+        committed seq.  Repeating the same or an earlier boundary is a
+        no-op.  Retired compressed bytes release append quota immediately.
+        """
+        if type(through) is not int or through < 0:
+            raise ValueError('through must be a nonnegative integer')
+        if checkpoint is not None and not callable(checkpoint):
+            raise TypeError('checkpoint must be callable or None')
+
+        with self._call_lock:
+            with self._writer_lock():
+                meta = self._recover()
+                high = meta['high']
+                old_through = meta['through']
+
+                if through > high:
+                    raise ValueError(
+                        f'prune boundary {through} exceeds highest committed '
+                        f'seq {high}')
+
+                new_through = max(old_through, through)
+                if new_through == old_through:
+                    return None
+
+                # Recompute the retained byte total from the objects that
+                # remain after advancing the boundary.
+                retained_bytes = 0
+                for seq in range(new_through + 1, high + 1):
+                    try:
+                        retained_bytes += os.path.getsize(self._member_path(seq))
+                    except FileNotFoundError:
+                        # Recovery reconciles committed ranges; a missing
+                        # retained object is external damage and surfaces via
+                        # the snapshot/open path.  Keep the accounting honest
+                        # by ignoring the absent size.
+                        pass
+
+                new_meta = {
+                    'v': CAPTURE_META_VERSION,
+                    'capacity': self._capacity,
+                    'high': high,
+                    'through': new_through,
+                    'bytes': retained_bytes,
+                }
+                meta_payload = json.dumps(
+                    new_meta, separators=(',', ':')).encode('utf-8')
+                meta_stage_path = _stage_json(
+                    self._tmp_dir, 'meta-prune-', meta_payload)
+                try:
+                    # The new boundary is staged but meta.json still publishes
+                    # the old one; all data objects are still present.
+                    if checkpoint is not None:
+                        checkpoint('prepared')
+
+                    os.replace(meta_stage_path, self._meta_path)
+                    _fsync_directory(self._root)
+                    meta_stage_path = None
+
+                    for seq in range(1, new_through + 1):
+                        _unlink_quiet(self._member_path(seq))
+                    _fsync_directory(self._data_dir)
+
+                    if checkpoint is not None:
+                        checkpoint('committed')
+                    return None
+                finally:
+                    if meta_stage_path is not None:
+                        _unlink_quiet(meta_stage_path)
+
+    def snapshot(self, first):
+        """Return a read-only short-read stream covering ``first``..high.
+
+        The returned object is both a binary stream (``read(n)``) and a
+        context manager.  It pins the member bytes it covers at creation;
+        later appends, prunes and writer restarts leave its bytes and EOF
+        fixed.  ``first`` at ``high + 1`` yields an empty stream; a pruned
+        ``first`` raises ``KeyError``; out-of-range values raise
+        ``ValueError``.
+        """
+        if type(first) is not int or first < 1:
+            raise ValueError('first must be a positive integer')
+
+        meta = self._read_meta()
+        if meta is None:
+            meta = self._fresh_meta()
+        high = int(meta.get('high', 0))
+        through = int(meta.get('through', 0))
+
+        if first > high + 1:
+            raise ValueError(
+                f'snapshot first {first} is beyond highest committed seq {high}')
+        if first <= through:
+            raise KeyError(first)
+
+        paths = [self._member_path(seq) for seq in range(first, high + 1)]
+        if paths:
+            self._ensure_layout()
+        return _SnapshotStream(paths)
