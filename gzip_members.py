@@ -1985,3 +1985,437 @@ def _dispatch_frame(intake, frame):
         intake.handle_end(station, batch)
     else:
         raise LiveIntakeError(f'unknown frame kind {kind!r}')
+
+
+# ---------------------------------------------------------------------------
+# Offline revisions: small binary patches between validated gzip versions
+# ---------------------------------------------------------------------------
+
+REVISION_RECORD_SIZE = 64 * 1024
+REVISION_MAX_RECORDS = 256
+REVISION_MAX_PLAIN = REVISION_RECORD_SIZE * REVISION_MAX_RECORDS  # 16 MiB
+REVISION_MAX_COMPRESSED = 17 * 1024 * 1024
+REVISION_PATCH_BUDGET = 128 * 1024
+REVISION_MAGIC = b'GZR1'
+_REVISION_CHUNK = 16 * 1024
+_REVISION_WORK_PREFIX = '.gzip-revision-work-'
+_REVISION_TMP_PREFIX = '.gzip-revision-out-'
+
+
+class RevisionTooLarge(Exception):
+    """A legal revision cannot be represented inside the 128 KiB patch budget."""
+
+
+class WrongRevisionBase(Exception):
+    """The offered old member does not match the receipt's old plaintext."""
+
+
+class InvalidRevision(Exception):
+    """A patch is over budget, malformed, truncated, appended, or cannot
+    reconstruct the plaintext length/digest promised by the receipt."""
+
+
+def _validate_revision_member(stream, plain_sink):
+    """Validate exactly one bounded gzip member, streaming plaintext to a sink.
+
+    Like ``_validate_single_member`` but with the revision-specific 17 MiB
+    compressed / 16 MiB plaintext caps, and with trailing-byte detection that
+    only probes one byte instead of draining the (possibly blocking) stream:
+    any byte after the complete member already proves the input violates the
+    single-member rule, so it never accumulates on the heap.
+
+    Returns ``(plain_size, plain_sha256)``.  Every structural, checksum,
+    limit or trailing failure raises ``InvalidMember``.
+    """
+    decoder = zlib.decompressobj(wbits=31)
+    hasher = hashlib.sha256()
+    plain_len = 0
+    fed = 0
+    held = b''
+
+    while True:
+        if not held:
+            chunk = stream.read(_REVISION_CHUNK)
+            if not chunk:
+                break  # source reached EOF before a complete member
+            held = bytes(chunk)
+
+        room = REVISION_MAX_PLAIN - plain_len
+        try:
+            if room <= 0:
+                piece = decoder.decompress(held, 1)
+                if piece:
+                    raise InvalidMember(0, fed, 'plaintext size limit exceeded')
+            else:
+                piece = decoder.decompress(held, min(room, _REVISION_CHUNK))
+        except zlib.error as exc:
+            raise InvalidMember(
+                0, 0, 'invalid gzip data or trailer') from exc
+
+        leftover = decoder.unconsumed_tail
+        eaten = len(held) - len(leftover)
+        fed += eaten
+        held = leftover
+
+        if piece:
+            plain_sink.write(piece)
+            hasher.update(piece)
+            plain_len += len(piece)
+        if plain_len > REVISION_MAX_PLAIN:
+            raise InvalidMember(0, fed, 'plaintext size limit exceeded')
+
+        if decoder.eof:
+            try:
+                decoder.flush()  # verifies the gzip CRC32/ISIZE trailer
+            except zlib.error as exc:
+                raise InvalidMember(
+                    0, fed, 'invalid gzip data or trailer') from exc
+
+            unused = bytes(decoder.unused_data)
+            if held:
+                # Defensive: input the decoder never consumed past eof is by
+                # definition trailing data after the single member.
+                raise InvalidMember(0, fed, 'trailing bytes after gzip member')
+            if fed > REVISION_MAX_COMPRESSED or \
+                    fed - len(unused) > REVISION_MAX_COMPRESSED:
+                raise InvalidMember(0, fed, 'compressed size limit exceeded')
+            if unused:
+                raise InvalidMember(
+                    0, fed, 'trailing bytes after gzip member')
+            # One bounded probe only; any byte past the member is a violation.
+            if stream.read(1):
+                raise InvalidMember(0, fed, 'trailing bytes after gzip member')
+            return plain_len, hasher.hexdigest()
+
+        if fed > REVISION_MAX_COMPRESSED:
+            raise InvalidMember(0, fed, 'compressed size limit exceeded')
+
+    raise InvalidMember(0, 0, 'truncated gzip stream or missing trailer')
+
+
+def _index_records(path):
+    """Stream a validated version plaintext and build its record index.
+
+    Returns ``(ordered_numbers, index)`` where ``index`` maps record number to
+    file offset.  Raises ``ValueError`` for any plaintext that is not a whole
+    number of 64 KiB records, holds a non-positive number, or repeats one.
+    Only one record and a small dict are on the heap.
+    """
+    index = {}
+    ordered = []
+    with open(path, 'rb') as handle:
+        offset = 0
+        while True:
+            record = handle.read(REVISION_RECORD_SIZE)
+            if not record:
+                break
+            if len(record) != REVISION_RECORD_SIZE:
+                raise ValueError('version plaintext is not a whole number of 64 KiB records')
+            number = struct.unpack('>I', record[:4])[0]
+            if number == 0:
+                raise ValueError('record number must be a positive integer')
+            if number in index:
+                raise ValueError(f'duplicate record number {number} within version')
+            index[number] = offset
+            ordered.append(number)
+            offset += REVISION_RECORD_SIZE
+    if not 1 <= len(ordered) <= REVISION_MAX_RECORDS:
+        raise ValueError('each version must contain 1 to 256 records')
+    return ordered, index
+
+
+def make_revision(old, new):
+    """Build a small binary patch between two validated gzip versions.
+
+    ``old`` and ``new`` are blocking binary streams, each carrying exactly one
+    standard gzip member (at most 17 MiB compressed, 16 MiB plaintext),
+    readable once from start to finish; the caller closes them.  The plaintext
+    of each version is 1..256 records of exactly 64 KiB, each beginning with a
+    unique positive big-endian record number.
+
+    Returns ``(patch, receipt)`` with ``receipt`` a trusted JSON object holding
+    ``old_sha256``, ``new_sha256`` and ``new_size`` (plaintext byte size).
+    Deletions, reorderings and at most one added or rewritten record always
+    fit the 128 KiB patch budget; any other legal change that does not fit
+    raises :class:`RevisionTooLarge`.
+    """
+    work_dir = tempfile.mkdtemp(prefix=_REVISION_WORK_PREFIX)
+    try:
+        old_fd, old_path = tempfile.mkstemp(
+            dir=work_dir, prefix='old-', suffix='.plain')
+        os.close(old_fd)
+        new_fd, new_path = tempfile.mkstemp(
+            dir=work_dir, prefix='new-', suffix='.plain')
+        os.close(new_fd)
+
+        with open(old_path, 'wb') as sink:
+            _old_size, old_digest = _validate_revision_member(old, sink)
+        with open(new_path, 'wb') as sink:
+            new_size, new_digest = _validate_revision_member(new, sink)
+
+        _old_order, old_index = _index_records(old_path)
+        new_order, new_index = _index_records(new_path)
+
+        payload_number = None
+        with open(old_path, 'rb') as old_handle, \
+                open(new_path, 'rb') as new_handle:
+            for number in new_order:
+                old_offset = old_index.get(number)
+                if old_offset is None:
+                    changed = True
+                else:
+                    old_handle.seek(old_offset)
+                    old_record = old_handle.read(REVISION_RECORD_SIZE)
+                    new_handle.seek(new_index[number])
+                    changed = new_handle.read(REVISION_RECORD_SIZE) != old_record
+                if not changed:
+                    continue
+                if payload_number is not None:
+                    raise RevisionTooLarge(
+                        'patch budget covers at most one added or rewritten record')
+                payload_number = number
+
+        header = bytearray(REVISION_MAGIC)
+        header += struct.pack('>H', len(new_order))
+        header += struct.pack(f'>{len(new_order)}I', *new_order)
+        if payload_number is None:
+            patch = bytes(header)
+        else:
+            with open(new_path, 'rb') as new_handle:
+                new_handle.seek(new_index[payload_number])
+                payload = new_handle.read(REVISION_RECORD_SIZE)
+            header += struct.pack('>I', payload_number)
+            patch = bytes(header) + payload
+
+        if len(patch) > REVISION_PATCH_BUDGET:
+            raise RevisionTooLarge(
+                f'revision patch of {len(patch)} bytes exceeds the '
+                f'{REVISION_PATCH_BUDGET} byte budget')
+
+        receipt = {
+            'old_sha256': old_digest,
+            'new_sha256': new_digest,
+            'new_size': new_size,
+        }
+        return patch, receipt
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _parse_revision_patch(patch):
+    """Strictly parse a GZR1 patch while it is fully in hand (max 128 KiB).
+
+    Returns ``(new_order, payload_number, payload)``.  Every over-budget,
+    malformed, truncated or appended patch raises :class:`InvalidRevision`.
+    """
+    if not isinstance(patch, (bytes, bytearray, memoryview)):
+        raise InvalidRevision('patch must be a binary object')
+    patch = bytes(patch)
+    if len(patch) > REVISION_PATCH_BUDGET:
+        raise InvalidRevision(
+            f'patch exceeds the {REVISION_PATCH_BUDGET} byte budget')
+    if len(patch) < 6 or patch[:4] != REVISION_MAGIC:
+        raise InvalidRevision('patch has a bad or missing magic header')
+
+    count = struct.unpack('>H', patch[4:6])[0]
+    if not 1 <= count <= REVISION_MAX_RECORDS:
+        raise InvalidRevision('patch record count out of range')
+
+    order_end = 6 + 4 * count
+    if len(patch) < order_end:
+        raise InvalidRevision('patch is truncated before its record order')
+    new_order = list(struct.unpack(f'>{count}I', patch[6:order_end]))
+    if any(number == 0 for number in new_order):
+        raise InvalidRevision('patch contains a zero record number')
+    if len(set(new_order)) != count:
+        raise InvalidRevision('patch record order contains duplicates')
+
+    remainder = len(patch) - order_end
+    if remainder == 0:
+        payload_number, payload = None, b''
+    elif remainder == 4 + REVISION_RECORD_SIZE:
+        payload_number = struct.unpack('>I', patch[order_end:order_end + 4])[0]
+        if payload_number == 0 or payload_number not in new_order:
+            raise InvalidRevision('payload record number is not in the new order')
+        payload = patch[order_end + 4:]
+    else:
+        raise InvalidRevision('patch has a truncated or appended payload section')
+
+    return new_order, payload_number, payload
+
+
+class _SelectiveRecordSpool:
+    """Plaintext sink that keeps only the records a revision still needs.
+
+    Bytes arrive in arbitrary streaming pieces.  Each record's number is read
+    from its first four bytes as soon as they arrive, so an unneeded record is
+    discarded in place and a needed one is written straight to its own spool
+    file; at most one 64 KiB record ever sits in the buffer.  Record-level
+    structural defects are recorded (not raised mid-decompression) so the
+    caller can compare the digest first and prefer :class:`WrongRevisionBase`.
+    """
+
+    __slots__ = ('work_dir', 'needed', 'paths', 'seen', 'buf',
+                 'current_number', 'structural_error')
+
+    def __init__(self, work_dir, needed):
+        self.work_dir = work_dir
+        self.needed = needed
+        self.paths = {}
+        self.seen = set()
+        self.buf = bytearray()
+        self.current_number = None
+        self.structural_error = None
+
+    def _finish_record(self):
+        number = self.current_number
+        if number is None or number == 0:
+            self.structural_error = \
+                ValueError('record number must be a positive integer')
+            return
+        if number in self.seen:
+            self.structural_error = ValueError(
+                f'duplicate record number {number} within version')
+            return
+        self.seen.add(number)
+        if number in self.needed:
+            fd, path = tempfile.mkstemp(
+                dir=self.work_dir, prefix=f'rec-{number}-', suffix='.bin')
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(self.buf)
+            self.paths[number] = path
+
+    def write(self, data):
+        incoming = len(data)
+        data = memoryview(data)
+        while data:
+            position = len(self.buf)
+            if position < 4:
+                take = min(len(data), 4 - position)
+                self.buf.extend(data[:take])
+                data = data[take:]
+                if len(self.buf) == 4 and self.current_number is None:
+                    self.current_number = struct.unpack('>I', self.buf[:4])[0]
+                continue
+            take = min(len(data), REVISION_RECORD_SIZE - position)
+            self.buf.extend(data[:take])
+            data = data[take:]
+            if len(self.buf) == REVISION_RECORD_SIZE:
+                self._finish_record()
+                self.buf = bytearray()
+                self.current_number = None
+        return incoming
+
+    def close(self):
+        if self.buf:
+            self.structural_error = \
+                ValueError('version plaintext is not a whole number of 64 KiB records')
+        if not 1 <= len(self.seen) <= REVISION_MAX_RECORDS:
+            self.structural_error = \
+                ValueError('each version must contain 1 to 256 records')
+
+
+def _check_revision_receipt(receipt):
+    """Validate the trusted receipt object's shape; return the three fields."""
+    if not isinstance(receipt, dict):
+        raise ValueError('receipt must be a JSON object')
+    old_digest = receipt.get('old_sha256')
+    new_digest = receipt.get('new_sha256')
+    new_size = receipt.get('new_size')
+    hex_re = re.compile(r'\A[0-9a-f]{64}\Z')
+    if not isinstance(old_digest, str) or not hex_re.fullmatch(old_digest):
+        raise ValueError('receipt old_sha256 must be 64 lowercase hex chars')
+    if not isinstance(new_digest, str) or not hex_re.fullmatch(new_digest):
+        raise ValueError('receipt new_sha256 must be 64 lowercase hex chars')
+    if type(new_size) is not int \
+            or not REVISION_RECORD_SIZE <= new_size <= REVISION_MAX_PLAIN \
+            or new_size % REVISION_RECORD_SIZE != 0:
+        raise ValueError('receipt new_size must be a valid plaintext byte size')
+    return old_digest, new_digest, new_size
+
+
+def install_revision(old, patch, receipt, destination):
+    """Verify ``old`` plus ``patch`` and atomically publish the new plaintext.
+
+    The offered old member's plaintext SHA-256 must equal the receipt's
+    ``old_sha256`` (a different gzip encoding of the same plaintext is fine; a
+    legal but different old version raises :class:`WrongRevisionBase`).  The
+    patch must be in budget, intact and reconstruct exactly ``new_size`` bytes
+    hashing to ``new_sha256``; every patch/reconstruction failure raises
+    :class:`InvalidRevision`.  Only after both inputs verify is the new
+    plaintext published to ``destination`` in one atomic replace.  A failed
+    call leaves an existing destination untouched and never creates a missing
+    one, so a corrected input can be retried.
+    """
+    expected_old, expected_new, new_size = _check_revision_receipt(receipt)
+    new_order, payload_number, payload = _parse_revision_patch(patch)
+    if len(new_order) * REVISION_RECORD_SIZE != new_size:
+        raise InvalidRevision(
+            'patch record order does not match the receipt new_size')
+
+    destination_str = os.fsdecode(os.fspath(destination))
+    parent = os.path.dirname(destination_str) or '.'
+    work_dir = tempfile.mkdtemp(prefix=_REVISION_WORK_PREFIX, dir=parent)
+    try:
+        spool = _SelectiveRecordSpool(work_dir, set(new_order))
+        try:
+            plain_size, plain_digest = _validate_revision_member(old, spool)
+        finally:
+            spool.close()
+
+        if plain_digest != expected_old or \
+                plain_size != len(spool.seen) * REVISION_RECORD_SIZE:
+            raise WrongRevisionBase(
+                'offered old version does not match the receipt old_sha256')
+        if spool.structural_error is not None:
+            # The digest already proved this is the wrong base; the record
+            # defect is a consequence of comparing against another version.
+            raise WrongRevisionBase(
+                'offered old version does not match the receipt old_sha256')
+
+        # The payload record (an addition or rewrite) comes from the patch
+        # itself, so it must not be required from the old version.
+        missing = [number for number in new_order
+                   if number != payload_number and number not in spool.paths]
+        if missing:
+            raise InvalidRevision(
+                f'patch requires records absent from the old version: {missing}')
+
+        # Reconstruct into a temp sibling so the final rename is atomic and
+        # every byte this call creates stays under destination's parent.
+        fd, tmp_path = tempfile.mkstemp(
+            dir=parent, prefix=_REVISION_TMP_PREFIX, suffix='.tmp')
+        os.close(fd)
+        try:
+            hasher = hashlib.sha256()
+            written = 0
+            with open(tmp_path, 'wb') as out:
+                for number in new_order:
+                    if number == payload_number:
+                        piece = payload
+                    else:
+                        spool_path = spool.paths[number]
+                        with open(spool_path, 'rb') as handle:
+                            piece = handle.read(REVISION_RECORD_SIZE)
+                        if len(piece) != REVISION_RECORD_SIZE:
+                            raise InvalidRevision('stored source record is incomplete')
+                        # Free the source record immediately so the shrinking
+                        # spool plus the growing output never hold two full
+                        # versions at once (disk stays near new_size).
+                        os.unlink(spool_path)
+                        del spool.paths[number]
+                    if len(piece) != REVISION_RECORD_SIZE:
+                        raise InvalidRevision('reconstructed record has the wrong length')
+                    out.write(piece)
+                    hasher.update(piece)
+                    written += len(piece)
+
+            if written != new_size or hasher.hexdigest() != expected_new:
+                raise InvalidRevision(
+                    'reconstructed plaintext failed its length/SHA-256 verification')
+            os.replace(tmp_path, destination_str)
+        except BaseException:
+            _discard_temp(tmp_path)
+            raise
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
