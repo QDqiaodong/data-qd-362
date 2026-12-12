@@ -2419,3 +2419,703 @@ def install_revision(old, patch, receipt, destination):
             raise
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Restart-safe capture handoff: two-route delivery with durable confirmations
+# ---------------------------------------------------------------------------
+
+HANDOFF_READ_SIZE = 16 * 1024
+HANDOFF_MAX_CAPACITY = 64 * 1024 * 1024
+HANDOFF_MAX_RETAINED = 64
+HANDOFF_MAX_PLAIN = 16 * 1024 * 1024
+HANDOFF_MAX_COMPRESSED = 17 * 1024 * 1024
+HANDOFF_META_VERSION = 1
+HANDOFF_META_NAME = 'meta.json'
+HANDOFF_LOCK_NAME = '.lock'
+HANDOFF_DATA_DIR = 'data'
+HANDOFF_TMP_DIR = 'tmp'
+HANDOFF_DATA_PREFIX = 'handoff-'
+HANDOFF_META_PREFIX = 'meta-'
+HANDOFF_RELAY_PREFIX = 'relay-'
+HANDOFF_ROUTES = ('qc', 'archive')
+HANDOFF_HEADER = struct.Struct('>II')
+HANDOFF_SCAN_INTERVAL = 0.1
+
+_HANDOFF_DATA_NAME_RE = re.compile(r'(\d+)\.raw\Z')
+
+
+def _validate_handoff_member(stream, seq, size, plain_sink):
+    """Validate exactly one gzip member, persisting its plaintext as it runs.
+
+    The member's compressed size must stay at most 17 MiB; the plaintext is
+    bounded by the caller-supplied ``size`` (1..16 MiB) while decompressing
+    and must equal ``size`` exactly at the complete, checksum-verified end.
+    Any trailing byte, truncation, structural/checksum defect or length
+    mismatch raises :class:`InvalidMember` carrying ``seq``.  Every source
+    ``read`` requests at most ``HANDOFF_READ_SIZE`` bytes and plaintext is
+    written straight to ``plain_sink`` in equally bounded pieces, so a 16 MiB
+    payload never materialises on the Python heap.  The caller owns and
+    closes ``stream``; it is never closed here.
+    """
+    decoder = zlib.decompressobj(wbits=31)
+    plain_len = 0
+    fed = 0
+    held = b''
+
+    while True:
+        if not held:
+            chunk = stream.read(HANDOFF_READ_SIZE)
+            if not chunk:
+                break  # source reached EOF before a complete member
+            held = bytes(chunk)
+
+        room = size - plain_len
+        try:
+            if room <= 0:
+                # Plain budget spent: one probe byte decides whether the
+                # member actually expands beyond the announced length.
+                piece = decoder.decompress(held, 1)
+                if piece:
+                    raise InvalidMember(
+                        seq, fed, 'plaintext length does not match size')
+            else:
+                piece = decoder.decompress(
+                    held, min(room, HANDOFF_READ_SIZE))
+        except zlib.error as exc:
+            raise InvalidMember(
+                seq, fed, 'invalid gzip data or trailer') from exc
+
+        leftover = decoder.unconsumed_tail
+        eaten = len(held) - len(leftover)
+        fed += eaten
+        held = leftover
+        if fed > HANDOFF_MAX_COMPRESSED:
+            raise InvalidMember(
+                seq, fed, 'compressed size limit exceeded')
+
+        if piece:
+            view = memoryview(piece)
+            while view:
+                written = plain_sink.write(view)
+                if written is None or written <= 0:
+                    raise InvalidMember(seq, fed, 'plaintext sink failure')
+                view = view[written:]
+            plain_len += len(piece)
+            if plain_len > size:
+                raise InvalidMember(
+                    seq, fed, 'plaintext length does not match size')
+
+        if decoder.eof:
+            try:
+                decoder.flush()  # verifies the gzip CRC32/ISIZE trailer
+            except zlib.error as exc:
+                raise InvalidMember(
+                    seq, fed, 'invalid gzip data or trailer') from exc
+
+            unused = bytes(decoder.unused_data)
+            member_size = fed - len(unused)
+            if member_size > HANDOFF_MAX_COMPRESSED:
+                raise InvalidMember(
+                    seq, fed, 'compressed size limit exceeded')
+            if held or unused:
+                raise InvalidMember(
+                    seq, member_size, 'trailing bytes after gzip member')
+            # One bounded probe only: any byte past the member is a violation
+            # of the exactly-one-member rule without draining a blocking sink.
+            if stream.read(1):
+                raise InvalidMember(
+                    seq, member_size, 'trailing bytes after gzip member')
+            if plain_len != size:
+                raise InvalidMember(
+                    seq, member_size, 'plaintext length does not match size')
+            return
+
+    raise InvalidMember(seq, 0, 'truncated gzip stream or missing trailer')
+
+
+class CaptureHandoff:
+    """A restart-safe, locally persisted two-route capture handoff.
+
+    Every admitted batch is retained as its *plaintext* in
+    ``data/<seq>.raw`` while at least one route still owes its confirmation;
+    the atomically replaced ``meta.json`` records the highest admitted seq,
+    the retained batches' plaintext sizes and, per route, the seqs that have
+    durably confirmed.  The capture process serialises :meth:`append`; a
+    separate handoff process runs :meth:`relay`.  Both may be open at once in
+    different processes over the same ``root`` and ``capacity``; an
+    exclusive ``flock`` serialises every metadata read-modify-write
+    transaction and every publication is a durable atomic replace, so a
+    process killed at any point leaves a coherent log that reopens with the
+    same capacity and replays only the batches each route has not confirmed.
+    """
+
+    def __init__(self, root, *, capacity):
+        if type(capacity) is not int:
+            raise ValueError(
+                f'capacity must be an integer in [1, {HANDOFF_MAX_CAPACITY}]')
+        if not 1 <= capacity <= HANDOFF_MAX_CAPACITY:
+            raise ValueError(
+                f'capacity must be an integer in [1, {HANDOFF_MAX_CAPACITY}]')
+        self._root = os.path.abspath(os.fspath(root))
+        os.makedirs(self._root, exist_ok=True)
+        if not os.path.isdir(self._root):
+            raise NotADirectoryError(
+                f'handoff root is not a directory: {self._root}')
+        self._capacity = capacity
+        self._data_dir = os.path.join(self._root, HANDOFF_DATA_DIR)
+        self._tmp_dir = os.path.join(self._root, HANDOFF_TMP_DIR)
+        self._meta_path = os.path.join(self._root, HANDOFF_META_NAME)
+        self._lock_path = os.path.join(self._root, HANDOFF_LOCK_NAME)
+        self._call_lock = threading.Lock()
+        os.makedirs(self._data_dir, exist_ok=True)
+        os.makedirs(self._tmp_dir, exist_ok=True)
+
+        try:
+            with open(self._meta_path, 'rb') as handle:
+                existing = json.loads(handle.read().decode('utf-8'))
+        except FileNotFoundError:
+            existing = None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            existing = None
+        if isinstance(existing, dict) and existing.get('capacity') is not None \
+                and int(existing['capacity']) != self._capacity:
+            raise ValueError(
+                f'CaptureHandoff capacity {self._capacity} differs from the '
+                f'persisted capacity {existing["capacity"]} of {self._root}')
+
+    @property
+    def root(self):
+        return self._root
+
+    @property
+    def capacity(self):
+        return self._capacity
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def _data_path(self, seq):
+        return os.path.join(self._data_dir, f'{seq:010d}.raw')
+
+    def _fresh_meta(self):
+        return {
+            'v': HANDOFF_META_VERSION,
+            'capacity': self._capacity,
+            'high': 0,
+            # Ordered, duplicate-free lists keyed by route name.
+            'batches': [],          # [seq, ...] retained in seq order
+            'sizes': {},            # seq -> plaintext byte size
+            'confirmed': {route: [] for route in HANDOFF_ROUTES},
+        }
+
+    @contextmanager
+    def _exclusive_lock(self):
+        """Cross-process writer serialization for one metadata transaction."""
+        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                pass
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    def _read_meta_locked(self):
+        """Read and validate metadata; the caller already holds the lock."""
+        try:
+            with open(self._meta_path, 'rb') as handle:
+                raw = handle.read()
+        except FileNotFoundError:
+            return self._fresh_meta()
+        meta = json.loads(raw.decode('utf-8'))
+        if not isinstance(meta, dict):
+            raise ValueError('handoff metadata is corrupt')
+        if int(meta.get('capacity', self._capacity)) != self._capacity:
+            raise ValueError(
+                f'CaptureHandoff capacity {self._capacity} differs from the '
+                f'persisted capacity {meta.get("capacity")} of {self._root}')
+        raw_batches = meta.get('batches')
+        raw_sizes = meta.get('sizes')
+        confirmed = meta.get('confirmed')
+        if not isinstance(raw_batches, list) \
+                or not isinstance(raw_sizes, dict) \
+                or not isinstance(confirmed, dict):
+            raise ValueError('handoff metadata is corrupt')
+        if set(confirmed) != set(HANDOFF_ROUTES):
+            raise ValueError('handoff metadata has an invalid route table')
+        try:
+            batches = [int(seq) for seq in raw_batches]
+            # JSON object keys are strings; normalise them to integer seqs.
+            sizes = {int(seq): int(size) for seq, size in raw_sizes.items()}
+        except (TypeError, ValueError):
+            raise ValueError('handoff metadata is corrupt')
+        if batches != sorted(batches) or len(set(batches)) != len(batches) \
+                or any(seq < 1 for seq in batches):
+            raise ValueError('handoff metadata has an invalid batch order')
+        for seq in batches:
+            if seq not in sizes or sizes[seq] < 1:
+                raise ValueError('handoff metadata is corrupt')
+        normalised_confirmed = {}
+        for route in HANDOFF_ROUTES:
+            seqs = confirmed[route]
+            if not isinstance(seqs, list):
+                raise ValueError('handoff metadata is corrupt')
+            try:
+                seqs = [int(seq) for seq in seqs]
+            except (TypeError, ValueError):
+                raise ValueError('handoff metadata is corrupt')
+            if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
+                raise ValueError('handoff metadata is corrupt')
+            if any(seq not in batches for seq in seqs):
+                raise ValueError('handoff metadata is corrupt')
+            normalised_confirmed[route] = seqs
+        meta['batches'] = batches
+        meta['sizes'] = sizes
+        meta['confirmed'] = normalised_confirmed
+        return meta
+
+    def _write_meta_locked(self, meta):
+        """Durably publish metadata by atomic replace; caller holds the lock."""
+        payload = json.dumps(meta, separators=(',', ':')).encode('utf-8')
+        fd, stage_path = tempfile.mkstemp(
+            dir=self._tmp_dir, prefix=HANDOFF_META_PREFIX, suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(stage_path, self._meta_path)
+            _fsync_directory(self._root)
+        except BaseException:
+            _unlink_quiet(stage_path)
+            raise
+
+    def _recover_locked(self):
+        """Reconcile the directory with committed metadata under the lock."""
+        present = set()
+        for name in os.listdir(self._data_dir):
+            match = _HANDOFF_DATA_NAME_RE.match(name)
+            if match:
+                present.add(int(match.group(1)))
+        meta = self._read_meta_locked()
+        retained = set(meta['batches'])
+        # Objects without a committed metadata record are orphan staging from
+        # an interrupted append; reclaim them.
+        for seq in present - retained:
+            _unlink_quiet(self._data_path(seq))
+        return meta
+
+    def _reclaim_my_staging(self, prefix):
+        """Remove this process role's staging left by a killed predecessor."""
+        try:
+            names = os.listdir(self._tmp_dir)
+        except FileNotFoundError:
+            return
+        for name in names:
+            if name.startswith(prefix):
+                _unlink_quiet(os.path.join(self._tmp_dir, name))
+
+    def append(self, seq, size, stream):
+        """Persist batch ``seq`` and admit it for two-route handoff.
+
+        Returns ``'appended'`` once the batch is durably retained, or
+        ``'seen'`` when ``seq`` is not newer than the next expected number.
+        A sequence gap raises :class:`ValueError`; a batch that would exceed
+        the byte capacity or the 64-batch retention ceiling returns
+        ``'full'``.  The three refusals never read ``stream``.  Any malformed,
+        over-limit, trailing or wrong-length member raises
+        :class:`InvalidMember`, and every rejection or input failure leaves
+        no batch retained and the sequence counter unadvanced.
+        """
+        if type(seq) is not int or not 1 <= seq <= 0xFFFFFFFF:
+            raise ValueError('seq must be a positive uint32')
+        if type(size) is not int or not 1 <= size <= HANDOFF_MAX_PLAIN:
+            raise ValueError(
+                f'size must be an integer in [1, {HANDOFF_MAX_PLAIN}]')
+
+        # One capture process serialises append calls; the lock also makes
+        # the read-modify-write transaction atomic against a relay process.
+        with self._call_lock:
+            self._reclaim_my_staging(HANDOFF_DATA_PREFIX)
+            with self._exclusive_lock():
+                meta = self._recover_locked()
+                high = int(meta['high'])
+                if seq <= high:
+                    return 'seen'
+                if seq != high + 1:
+                    raise ValueError(
+                        f'sequence gap: next expected seq is {high + 1}, '
+                        f'got {seq}')
+                retained_bytes = sum(
+                    int(meta['sizes'][s]) for s in meta['batches'])
+                if len(meta['batches']) >= HANDOFF_MAX_RETAINED \
+                        or retained_bytes + size > self._capacity:
+                    return 'full'
+
+                fd, part_path = tempfile.mkstemp(
+                    dir=self._tmp_dir,
+                    prefix=f'{HANDOFF_DATA_PREFIX}{seq:010d}-',
+                    suffix='.part')
+                try:
+                    with os.fdopen(fd, 'wb') as sink:
+                        _validate_handoff_member(
+                            stream, seq, size, sink)
+                        sink.flush()
+                        os.fsync(sink.fileno())
+                    final_path = self._data_path(seq)
+                    os.rename(part_path, final_path)
+                    _fsync_directory(self._data_dir)
+
+                    new_meta = {
+                        'v': HANDOFF_META_VERSION,
+                        'capacity': self._capacity,
+                        'high': seq,
+                        'batches': meta['batches'] + [seq],
+                        'sizes': {**meta['sizes'], seq: size},
+                        'confirmed': {
+                            route: list(meta['confirmed'][route])
+                            for route in HANDOFF_ROUTES},
+                    }
+                    self._write_meta_locked(new_meta)
+                except BaseException:
+                    _unlink_quiet(part_path)
+                    raise
+                return 'appended'
+
+    # -- relay -------------------------------------------------------------
+
+    class _Route:
+        """Per-route non-blocking send/confirmation state."""
+
+        __slots__ = ('name', 'send_fd', 'ack_fd', 'pending', 'queued',
+                     'sent', 'cur', 'cur_size', 'cur_pos', 'header',
+                     'header_sent', 'data_fd', 'send_armed', 'dead', 'ack_buf')
+
+        def __init__(self, name, send_fd, ack_fd):
+            self.name = name
+            self.send_fd = send_fd
+            self.ack_fd = ack_fd
+            # Retained seqs this route still owes a complete message for,
+            # strictly increasing; the head is the message in progress.
+            self.pending = []
+            self.queued = set()
+            # Seqs whose full message has landed on *this* connection and so
+            # are eligible for a consumer confirmation.  In-memory only: a
+            # restart rebuilds it empty and resends every unconfirmed batch.
+            self.sent = set()
+            self.cur = None
+            self.cur_size = 0
+            self.cur_pos = 0
+            self.header = b''
+            self.header_sent = 0
+            self.data_fd = None
+            self.send_armed = False
+            self.dead = False
+            self.ack_buf = bytearray()
+
+    def relay(self, routes, *, confirmed=None):
+        """Relay retained batches to the fixed ``qc`` and ``archive`` routes.
+
+        Each route supplies ``(send write fd, confirmation read fd)``: two
+        distinct non-blocking pipe descriptors owned and closed by the
+        caller.  A route sends, in increasing batch order, one message per
+        retained batch it has not durably confirmed -- an 8-byte big-endian
+        header of batch number and plaintext length followed by the whole
+        plaintext -- and accepts 4-byte big-endian batch-number
+        confirmations, possibly split across writes.  Only a batch whose
+        full message has been sent on this connection is confirmable;
+        early, unknown or duplicate confirmations are ignored.  Confirmations
+        are persisted before ``confirmed(route, seq)`` (when supplied) is
+        invoked once per newly confirmed pair; a batch's quota is released
+        and its plaintext removed only after both routes confirm.
+
+        A blocked send never stalls confirmation handling, the other route
+        or capture admission.  EOF on the confirmation pipe or a broken send
+        pipe retires just that route (its unconfirmed batches keep occupying
+        quota); the call returns once both routes have retired.
+        """
+        if confirmed is not None and not callable(confirmed):
+            raise TypeError('confirmed must be callable or None')
+        if not isinstance(routes, dict) or set(routes) != set(HANDOFF_ROUTES):
+            raise ValueError(
+                f'routes must contain exactly the routes {HANDOFF_ROUTES!r}')
+
+        state = {}
+        seen_fds = set()
+        for route in HANDOFF_ROUTES:
+            pair = routes[route]
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(
+                    f'route {route!r} needs a (send fd, ack fd) pair')
+            send_fd, ack_fd = pair
+            if type(send_fd) is not int or type(ack_fd) is not int \
+                    or send_fd < 0 or ack_fd < 0 or send_fd == ack_fd:
+                raise ValueError(
+                    f'route {route!r} needs two distinct non-negative fds')
+            for fd in (send_fd, ack_fd):
+                if fd in seen_fds:
+                    raise ValueError('the four route descriptors must be distinct')
+                seen_fds.add(fd)
+                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                if not (flags & os.O_NONBLOCK):
+                    raise ValueError(
+                        f'route fd {fd} must be non-blocking (O_NONBLOCK)')
+            state[route] = self._Route(route, send_fd, ack_fd)
+
+        self._reclaim_my_staging(HANDOFF_RELAY_PREFIX)
+        selector = selectors.DefaultSelector()
+        callbacks = []
+        try:
+            for route in state.values():
+                # Both descriptors are registered for the route's whole life.
+                # A send fd stays armed for writing so a broken read end is
+                # noticed even while no message is actively being pumped;
+                # pump() is a no-op whenever the route has no current head.
+                for fd, mask, kind in (
+                        (route.ack_fd, selectors.EVENT_READ, 'ack'),
+                        (route.send_fd, selectors.EVENT_WRITE, 'send')):
+                    try:
+                        selector.register(fd, mask, data=(kind, route))
+                    except OSError:
+                        # The caller closed a descriptor before the loop.
+                        self._retire(route, selector)
+                        break
+                else:
+                    route.send_armed = True
+            self._scan(state, selector)
+
+            while True:
+                # Re-evaluated every iteration so a route retired on an ack
+                # EOF with no further selector events still ends the loop.
+                if all(route.dead for route in state.values()):
+                    break
+                events = selector.select(timeout=HANDOFF_SCAN_INTERVAL)
+                for key, _mask in events:
+                    kind, route = key.data
+                    if kind == 'ack':
+                        if not route.dead:
+                            self._read_acks(route, state, selector, callbacks)
+                    else:
+                        if not route.dead:
+                            self._pump(route, state, selector, callbacks)
+                # User-visible callbacks run outside every lock/selector path.
+                while callbacks:
+                    route_name, seq = callbacks.pop(0)
+                    if confirmed is not None:
+                        confirmed(route_name, seq)
+                if not all(route.dead for route in state.values()):
+                    self._scan(state, selector)
+        finally:
+            for route in state.values():
+                if route.data_fd is not None:
+                    try:
+                        os.close(route.data_fd)
+                    except OSError:
+                        pass
+                for fd in (route.send_fd, route.ack_fd):
+                    try:
+                        selector.unregister(fd)
+                    except (KeyError, ValueError):
+                        pass
+            selector.close()
+
+    def _scan(self, state, selector):
+        """Enqueue batches newly admitted since the previous scan, in order.
+
+        A batch a route has already durably confirmed is never enqueued for
+        that route, so a reopened handoff resends only the batches each
+        route still owes.  Confirmations are read under the same lock as the
+        retained batch list for a consistent snapshot.
+        """
+        with self._exclusive_lock():
+            meta = self._read_meta_locked()
+            batches = list(meta['batches'])
+            sizes = dict(meta['sizes'])
+            confirmed = {
+                route: set(meta['confirmed'][route])
+                for route in HANDOFF_ROUTES}
+        for route in state.values():
+            if route.dead:
+                continue
+            for seq in batches:
+                if seq in route.queued or seq in confirmed[route.name]:
+                    continue
+                route.queued.add(seq)
+                route.pending.append(seq)
+            if route.cur is None and route.pending:
+                self._arm_head(route, sizes)
+
+    def _arm_head(self, route, sizes):
+        """Start the FIFO head message at its first byte."""
+        seq = route.pending[0]
+        try:
+            fd = os.open(self._data_path(seq), os.O_RDONLY)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f'retained batch {seq} is missing from {self._root}') from exc
+        route.data_fd = fd
+        route.cur = seq
+        route.cur_size = sizes.get(seq, os.fstat(fd).st_size)
+        route.cur_pos = 0
+        route.header = HANDOFF_HEADER.pack(seq, route.cur_size)
+        route.header_sent = 0
+
+    def _pump(self, route, state, selector, callbacks):
+        """Write as much of the current message as the non-blocking pipe takes.
+
+        On EAGAIN the level-triggered write registration stays armed, so the
+        selector re-invokes this method exactly when the pipe has room; the
+        write resumes from the recorded offset without resending a byte.
+        """
+        if route.cur is None:
+            return
+        try:
+            if route.header_sent < len(route.header):
+                sent = os.write(
+                    route.send_fd,
+                    memoryview(route.header)[route.header_sent:])
+                if sent:
+                    route.header_sent += sent
+                if route.header_sent < len(route.header):
+                    return
+            while True:
+                chunk = os.pread(
+                    route.data_fd, HANDOFF_READ_SIZE, route.cur_pos)
+                if not chunk:
+                    break
+                sent = os.write(route.send_fd, chunk)
+                if sent == 0:
+                    return
+                route.cur_pos += sent
+                if sent < len(chunk):
+                    return  # EAGAIN/short write: resume from this offset
+        except BlockingIOError:
+            return  # pipe temporarily full; level-triggered registration stays
+        except OSError:
+            # EPIPE/EBADF: the send side is gone.  Retire only this route;
+            # unconfirmed batches continue to occupy their quota.
+            self._retire(route, selector)
+            return
+
+        if route.cur_pos >= route.cur_size:
+            self._message_done(route, state, selector, callbacks)
+
+    def _message_done(self, route, state, selector, callbacks):
+        """A complete message landed: mark it sent and advance the FIFO.
+
+        Sending does not confirm anything: the batch becomes eligible for the
+        consumer's confirmation but keeps occupying quota until both routes
+        durably confirm.  The next queued message is armed immediately, so a
+        route can have several batches in flight before the first ack returns.
+        The send descriptor stays registered for the route's whole life.
+        """
+        seq = route.pending.pop(0)
+        route.sent.add(seq)
+        route.cur = None
+        try:
+            os.close(route.data_fd)
+        except OSError:
+            pass
+        route.data_fd = None
+
+        if route.dead:
+            # The send pipe broke while this completion was being handled;
+            # the route is retired and its descriptor already cleaned up.
+            return
+        if route.pending:
+            self._arm_head(route, self._current_sizes())
+
+    def _current_sizes(self):
+        try:
+            with self._exclusive_lock():
+                return dict(self._read_meta_locked()['sizes'])
+        except (OSError, ValueError):
+            return {}
+
+    def _release_if_both_confirmed_locked(self, meta, seq):
+        """Drop a batch both routes confirmed; return released (route, seq)."""
+        confirmed_sets = {
+            route: set(meta['confirmed'][route]) for route in HANDOFF_ROUTES}
+        if seq not in confirmed_sets['qc'] \
+                or seq not in confirmed_sets['archive']:
+            return []
+        release = [(route, seq) for route in HANDOFF_ROUTES]
+        meta['batches'] = [s for s in meta['batches'] if s != seq]
+        for route in HANDOFF_ROUTES:
+            meta['confirmed'][route] = \
+                [s for s in meta['confirmed'][route] if s != seq]
+        meta['sizes'].pop(seq, None)
+        self._write_meta_locked(meta)
+        return release
+
+    def _read_acks(self, route, state, selector, callbacks):
+        """Drain one route's confirmation pipe and apply each complete ack."""
+        try:
+            chunk = os.read(route.ack_fd, HANDOFF_READ_SIZE)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._retire(route, selector)
+            return
+        if not chunk:
+            # Confirmation pipe EOF: the consumer will never confirm again.
+            self._retire(route, selector)
+            return
+        route.ack_buf.extend(chunk)
+        while len(route.ack_buf) >= 4:
+            seq = struct.unpack('>I', bytes(route.ack_buf[:4]))[0]
+            del route.ack_buf[:4]
+            self._apply_ack(route, seq, callbacks)
+
+    def _apply_ack(self, route, seq, callbacks):
+        """Persist one confirmation when this connection earned it.
+
+        A batch is confirmable only once its complete message has been sent
+        on this connection (it is in the in-memory ``sent`` set).  Early,
+        unknown or duplicate confirmations are inert; the other route's
+        confirmation can never substitute for this one.
+        """
+        if seq == 0 or seq not in route.sent:
+            return  # unknown, never offered, or not fully sent this connection
+        with self._exclusive_lock():
+            meta = self._read_meta_locked()
+            if seq not in meta['batches']:
+                return  # already released or unknown
+            if seq in meta['confirmed'][route.name]:
+                return  # duplicate confirmation
+            meta['confirmed'][route.name] = \
+                sorted(meta['confirmed'][route.name] + [seq])
+            self._write_meta_locked(meta)
+            release = self._release_if_both_confirmed_locked(meta, seq)
+        callbacks.append((route.name, seq))
+        for _route_name, dropped in release:
+            _unlink_quiet(self._data_path(dropped))
+            _fsync_directory(self._data_dir)
+
+    def _retire(self, route, selector):
+        """Take one route out of service without touching the other route."""
+        if route.dead:
+            return
+        route.dead = True
+        if route.data_fd is not None:
+            try:
+                os.close(route.data_fd)
+            except OSError:
+                pass
+            route.data_fd = None
+        route.cur = None
+        for fd in (route.send_fd, route.ack_fd):
+            try:
+                selector.unregister(fd)
+            except (KeyError, ValueError):
+                pass
+        route.send_armed = False
